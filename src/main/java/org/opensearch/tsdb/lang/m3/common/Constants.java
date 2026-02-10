@@ -56,7 +56,6 @@ public class Constants {
             "histogramCDF",
             "jainCP",
             "mapKey",
-            "mockFetch",
             "mockFetchLine",
             "mockFetchLinear",
             "mockFetchPeriodic",
@@ -133,6 +132,11 @@ public class Constants {
          * fetch function name.
          */
         public static final String FETCH = "fetch";
+
+        /**
+         * mockFetch function name.
+         */
+        public static final String MOCK_FETCH = "mockFetch";
 
         /**
          * head function name.
