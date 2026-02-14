@@ -50,6 +50,7 @@ import org.opensearch.tsdb.lang.m3.stage.KeepLastValueStage;
 import org.opensearch.tsdb.lang.m3.stage.LogarithmStage;
 import org.opensearch.tsdb.lang.m3.stage.MaxStage;
 import org.opensearch.tsdb.lang.m3.stage.MinStage;
+import org.opensearch.tsdb.lang.m3.stage.MockFetchStage;
 import org.opensearch.tsdb.lang.m3.stage.OffsetStage;
 import org.opensearch.tsdb.lang.m3.stage.MovingStage;
 import org.opensearch.tsdb.lang.m3.stage.PerSecondRateStage;
@@ -91,6 +92,7 @@ import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.IntegralPlanNode;
 import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.KeepLastValuePlanNode;
 import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.LogarithmPlanNode;
 import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.M3PlanNode;
+import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.MockFetchPlanNode;
 import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.MovingPlanNode;
 import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.OffsetPlanNode;
 import org.opensearch.tsdb.lang.m3.m3ql.plan.nodes.PerSecondPlanNode;
@@ -408,6 +410,63 @@ public class SourceBuilderVisitor extends M3PlanVisitor<SourceBuilderVisitor.Com
                 )
             );
         }
+
+        return holder;
+    }
+
+    @Override
+    public ComponentHolder visit(MockFetchPlanNode planNode) {
+        // Add TruncateStage if this is root visitor and time buffer was adjusted
+        if (isRootVisitor && context.isTimeBufferAdjusted() && (stageStack.isEmpty() || !(stageStack.get(0) instanceof TruncateStage))) {
+            long truncateStart = context.getTruncateStartTime() != null ? context.getTruncateStartTime() : params.startTime();
+            stageStack.add(0, new TruncateStage(truncateStart, params.endTime()));
+        }
+
+        // Create MockFetchStage - generates synthetic data on coordinator
+        MockFetchStage mockFetchStage = new MockFetchStage(planNode.getValues(), planNode.getTags(), params.startTime(), params.step());
+
+        // Build coordinator stages: MockFetchStage followed by all accumulated pipeline stages
+        List<PipelineStage> coordinatorStages = new ArrayList<>();
+        coordinatorStages.add(mockFetchStage);
+        while (!stageStack.isEmpty()) {
+            coordinatorStages.add(stageStack.pop());
+        }
+
+        ComponentHolder holder = new ComponentHolder(planNode.getId());
+
+        // MockFetch doesn't read from documents but we need the aggregation framework to execute
+        // Use matchAll to include all documents
+        holder.addQuery(QueryBuilders.matchAllQuery());
+
+        // Create a dummy TimeSeriesUnfoldAggregationBuilder that MockFetchStage can replace
+        // The unfold won't actually execute because MockFetchStage is coordinator-only and generates its own data
+        // But we need it to satisfy the coordinator's requirement for a TimeSeriesProvider parent
+        String unfoldAggName = planNode.getId() + "_unfold";
+        TimeSeriesUnfoldAggregationBuilder unfoldAgg = new TimeSeriesUnfoldAggregationBuilder(
+            unfoldAggName,
+            null,  // null stages - field won't be serialized, MockFetchStage will provide all the data
+            params.startTime(),
+            params.endTime(),
+            params.step()
+        );
+
+        // Add the dummy unfold aggregation wrapped in a filter
+        FilterAggregationBuilder filterAgg = new FilterAggregationBuilder(String.valueOf(planNode.getId()), QueryBuilders.matchAllQuery());
+        filterAgg.subAggregation(unfoldAgg);
+        holder.addFilterAggregationBuilder(filterAgg);
+
+        // Add coordinator that references the unfold aggregation
+        // The coordinator will extract (empty) time series from unfold, then MockFetchStage generates the real data
+        String unfoldPath = planNode.getId() + ">" + unfoldAggName;
+        holder.addPipelineAggregationBuilder(
+            new TimeSeriesCoordinatorAggregationBuilder(
+                planNode.getId() + COORDINATOR_NAME_SUFFIX,
+                coordinatorStages,
+                EMPTY_MAP,  // No macros
+                Map.of(unfoldAggName, unfoldPath),  // Reference the unfold
+                unfoldAggName  // Use unfold as input (MockFetchStage will replace its data)
+            )
+        );
 
         return holder;
     }
@@ -950,10 +1009,21 @@ public class SourceBuilderVisitor extends M3PlanVisitor<SourceBuilderVisitor.Com
             return queryComponentHolder.getPipelineAggregationBuilders().getLast().getName();
         }
 
-        // Otherwise, return the unfold aggregation reference
-        return queryComponentHolder.getId() + AggregationConstants.BUCKETS_PATH_SEPARATOR + queryComponentHolder
-            .getUnfoldAggregationBuilder()
-            .getName();
+        // If there's an unfold aggregation, return its reference
+        if (queryComponentHolder.getUnfoldAggregationBuilder() != null) {
+            return queryComponentHolder.getId() + AggregationConstants.BUCKETS_PATH_SEPARATOR + queryComponentHolder
+                .getUnfoldAggregationBuilder()
+                .getName();
+        }
+
+        // For MockFetch with filter parent containing coordinator: {filterId}>{coordinatorId}
+        if (!queryComponentHolder.getFilterAggregationBuilders().isEmpty()) {
+            // The filter contains the coordinator as a sub-aggregation
+            return queryComponentHolder.getId() + AggregationConstants.BUCKETS_PATH_SEPARATOR + queryComponentHolder.getId()
+                + COORDINATOR_NAME_SUFFIX;
+        }
+
+        throw new IllegalStateException("Cannot determine terminal reference for component holder " + queryComponentHolder.getId());
     }
 
     private TimeRange getAdjustedFetchTimeRange() {
@@ -1126,6 +1196,7 @@ public class SourceBuilderVisitor extends M3PlanVisitor<SourceBuilderVisitor.Com
             if (unfoldAggregationBuilder != null) {
                 searchSourceBuilder.aggregation(unfoldAggregationBuilder);
             }
+
             for (FilterAggregationBuilder filterAgg : filterAggregationBuilders) {
                 searchSourceBuilder.aggregation(filterAgg);
             }

@@ -284,10 +284,13 @@ public class TimeSeriesCoordinatorAggregator extends SiblingPipelineAggregator {
                 );
             }
             resultTimeSeries = availableReferences.get(inputReference);
-
-            // Apply main pipeline stages sequentially
-            resultTimeSeries = executeStages(stages, resultTimeSeries, availableReferences);
         }
+
+        // Apply main pipeline stages sequentially
+        // When availableReferences is empty (e.g., MockFetch), resultTimeSeries starts as null
+        // and the first stage (MockFetchStage) generates data from scratch
+        resultTimeSeries = executeStages(stages, resultTimeSeries, availableReferences);
+
         return resultTimeSeries != null ? resultTimeSeries : List.of();
     }
 
