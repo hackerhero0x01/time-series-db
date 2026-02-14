@@ -60,6 +60,7 @@ import org.opensearch.tsdb.query.search.TimeRangePruningQueryBuilder;
 import org.opensearch.tsdb.query.aggregator.InternalTimeSeries;
 import org.opensearch.tsdb.query.aggregator.InternalTSDBStats;
 import org.opensearch.tsdb.query.aggregator.TimeSeriesCoordinatorAggregationBuilder;
+import org.opensearch.tsdb.query.aggregator.TimeSeriesStreamingAggregationBuilder;
 import org.opensearch.tsdb.query.aggregator.TimeSeriesUnfoldAggregationBuilder;
 import org.opensearch.tsdb.query.rest.RemoteIndexSettingsCache;
 import org.opensearch.tsdb.query.rest.RestM3QLAction;
@@ -689,7 +690,12 @@ public class TSDBPlugin extends Plugin implements SearchPlugin, EnginePlugin, Ac
                 TimeSeriesUnfoldAggregationBuilder.NAME,
                 TimeSeriesUnfoldAggregationBuilder::new,
                 TimeSeriesUnfoldAggregationBuilder::parse
-            ).addResultReader(InternalTimeSeries::new).setAggregatorRegistrar(TimeSeriesUnfoldAggregationBuilder::registerAggregators)
+            ).addResultReader(InternalTimeSeries::new).setAggregatorRegistrar(TimeSeriesUnfoldAggregationBuilder::registerAggregators),
+            new AggregationSpec(
+                TimeSeriesStreamingAggregationBuilder.NAME,
+                TimeSeriesStreamingAggregationBuilder::new,
+                TimeSeriesStreamingAggregationBuilder::parse
+            ).addResultReader(InternalTimeSeries::new).setAggregatorRegistrar(TimeSeriesStreamingAggregationBuilder::registerAggregators)
         );
     }
 
